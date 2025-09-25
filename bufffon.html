@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>蒲丰投针可视化模拟器</title>
+    <style>
+        /* 基础样式 */
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; max-width: 800px; margin: 40px auto; padding: 20px; background-color: #f4f4f9; }
+        h1 { text-align: center; color: #333; }
+        .controls { display: flex; justify-content: space-between; margin-bottom: 20px; padding: 15px; border: 1px solid #ccc; border-radius: 8px; background-color: #fff; }
+        .input-group { flex-grow: 1; margin-right: 15px; }
+        .input-group label { display: block; margin-bottom: 5px; font-weight: bold; color: #555; font-size: 0.9em; }
+        .input-group input { width: 90%; padding: 8px; border: 1px solid #ddd; border-radius: 4px; }
+        button { padding: 10px 20px; background-color: #007bff; color: white; border: none; border-radius: 5px; cursor: pointer; font-size: 1em; transition: background-color 0.3s; }
+        button:hover { background-color: #0056b3; }
+        button:disabled { background-color: #aaa; cursor: not-allowed; }
+
+        /* Canvas 样式 */
+        #buffonCanvas { border: 2px solid #333; display: block; margin: 20px auto; background-color: #fff; }
+
+        /* 结果显示 */
+        #results { margin-top: 20px; padding: 15px; border-top: 2px dashed #007bff; background-color: #e9f7ee; border-radius: 4px; }
+        #results p { margin: 5px 0; }
+        #pi-value { font-size: 1.6em; font-weight: bold; color: #dc3545; }
+        .cross-count { color: #28a745; font-weight: bold; }
+        .progress-bar { background-color: #ddd; border-radius: 4px; height: 20px; margin-top: 10px; }
+        .progress-bar-fill { height: 100%; background-color: #ffc107; border-radius: 4px; text-align: center; line-height: 20px; color: #333; font-weight: bold; font-size: 0.8em; transition: width 0.3s; }
+    </style>
+</head>
+<body>
+
+    <h1>蒲丰投针 可视化模拟器</h1>
+
+    <div class="controls">
+        <div class="input-group">
+            <label for="totalDrops">总投针次数 </label>
+            <input type="number" id="totalDrops" value="50" min="10" step="10000" required>
+        </div>
+        <div class="input-group">
+            <label for="lineDistance">平行线距离 </label>
+            <input type="number" id="lineDistance" value="1.0" min="0.1" step="0.1">
+        </div>
+        <div class="input-group">
+            <label for="needleLength">针的长度 </label>
+            <input type="number" id="needleLength" value="1.0" min="0.1" step="0.1">
+        </div>
+        <button id="startButton" onclick="startVisualSimulation()">开始模拟</button>
+    </div>
+
+    <canvas id="buffonCanvas" width="600" height="400"></canvas>
+
+    <div id="results">
+        <h2>模拟结果 (实时更新)</h2>
+        <p>总投针次数: <span id="total-count">0</span></p>
+        <p>相交次数: <span class="cross-count" id="crosses">0</span></p>
+        <p>估算 的值: <span id="pi-value">等待运行...</span></p>
+        <p>理论 的值: <span>3.14159265...</span></p>
+        
+        <div class="progress-bar">
+            <div class="progress-bar-fill" id="progressBarFill" style="width: 0%;">0%</div>
+        </div>
+    </div>
+
+    <script>
+        // --- 全局常量和变量 ---
+        const CANVAS_ID = 'buffonCanvas';
+        const VISUAL_LIMIT = 2000; // 仅绘制前 2000 根针，以保持浏览器流畅
+        const DRAW_SPEED_MS = 1;   // 每根针绘制间隔 (毫秒)
+
+        let N_current = 0;         // 当前已投针总数
+        let Nc_total = 0;          // 总相交次数
+        let N_total = 0;           // 用户设定的总投针次数
+        let L = 1.0;               // 平行线距离
+        let l = 1.0;               // 针的长度
+        let isRunning = false;     // 模拟状态标志
+        let lineSpacingPx = 0;     // 平行线在 Canvas 上的像素距离
+        
+        const canvas = document.getElementById(CANVAS_ID);
+        const ctx = canvas.getContext('2d');
+        const startButton = document.getElementById('startButton');
+
+        // --- 绘图函数 ---
+
+        /**
+         * 绘制背景和平行线，并计算线间距的像素值。
+         * @returns {number} 实际绘制时的线间距 (像素)
+         */
+        function drawLines() {
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+            ctx.strokeStyle = '#555';
+            ctx.lineWidth = 2;
+            
+            // 为了让 L=1.0 时看起来合理，我们将 Canvas 高度的 1/4 作为 L 的比例。
+            // 假设我们只在 Canvas 上显示 4 个 L 的距离。
+            const numLines = 5; 
+            const spacingPx = canvas.height / (numLines - 1); 
+            
+            for (let i = 0; i < numLines; i++) {
+                let y = i * spacingPx;
+                ctx.beginPath();
+                ctx.moveTo(0, y);
+                ctx.lineTo(canvas.width, y);
+                ctx.stroke();
+            }
+            // 返回 L 对应的像素距离 (即线间距)
+            return spacingPx; 
+        }
+
+        /**
+         * 绘制单根针。
+         */
+        function drawNeedle(d, theta, center_y, isCrossed) {
+            // 将针长 l 映射到 Canvas 上的像素长度
+            const needleLengthPx = (l / L) * lineSpacingPx; 
+            
+            // 随机选择针的中心x坐标
+            const center_x = Math.random() * canvas.width;
+            
+            // 计算针的两端点
+            const halfLen = needleLengthPx / 2;
+            // 角度 theta 是 [0, π/2]，这里需要处理为全角 [0, 2π]
+            // 为了简化，我们让 theta 再次随机决定方向，使它分布在 [0, 2π]
+            const full_theta = Math.random() * 2 * Math.PI; 
+
+            const x1 = center_x - halfLen * Math.cos(full_theta);
+            const y1 = center_y - halfLen * Math.sin(full_theta);
+            const x2 = center_x + halfLen * Math.cos(full_theta);
+            const y2 = center_y + halfLen * Math.sin(full_theta);
+            
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            
+            // 相交用红色，不相交用蓝色
+            ctx.strokeStyle = isCrossed ? 'red' : 'blue';
+            ctx.lineWidth = 1;
+            ctx.stroke();
+        }
+
+        // --- 模拟核心函数 ---
+
+        /**
+         * 模拟并绘制单次投针 (使用 setTimeout 实现动画)
+         */
+        function simulateAndAnimate() {
+            if (!isRunning || N_current >= N_total) {
+                // 模拟结束或停止
+                isRunning = false;
+                startButton.textContent = "模拟完成";
+                startButton.disabled = false;
+                
+                // 最终计算 Pi
+                let finalPi = (2 * l / L) * (N_total / Nc_total);
+                if (Nc_total === 0) finalPi = NaN;
+
+                document.getElementById('pi-value').textContent = isNaN(finalPi) 
+                    ? "计算失败" 
+                    : finalPi.toFixed(8) + " (最终)";
+                return;
+            }
+
+            // 1. 模拟距离 d 和角度 theta (核心计算，使用实际值 L 和 l)
+            const d_sim = Math.random() * (L / 2);      // [0, L/2]
+            const theta_sim = Math.random() * (Math.PI / 2); // [0, π/2]
+            
+            // 2. 判断是否相交
+            const isCrossed = d_sim < (l / 2) * Math.sin(theta_sim);
+            if (isCrossed) {
+                Nc_total++;
+            }
+            N_current++; // 总投针数增加
+
+            // 3. 确定绘制的中心Y坐标 (仅当在可视化限制内才需要计算精确的 Y 坐标)
+            if (N_current <= VISUAL_LIMIT) {
+                // 将 d_sim [0, L/2] 映射到 Canvas 距离 [0, lineSpacingPx/2]
+                const d_px = d_sim * (lineSpacingPx / (L / 2)); 
+                
+                // 确定针中心在哪两个平行线之间 (例如在第 i 条线和第 i+1 条线之间)
+                const numLinesInCanvas = canvas.height / lineSpacingPx;
+                const lineIndex = Math.floor(Math.random() * numLinesInCanvas);
+                const lowerLineY = lineIndex * lineSpacingPx;
+                
+                // 随机决定是靠近上方线还是下方线
+                const center_y = Math.random() < 0.5 
+                    ? lowerLineY + d_px                 // 靠近上方线
+                    : lowerLineY + lineSpacingPx - d_px; // 靠近下方线
+                
+                // 绘制针
+                drawNeedle(d_sim, theta_sim, center_y, isCrossed);
+            }
+
+            // 4. 更新结果显示
+            updateResults();
+
+            // 5. 循环调用自身实现动画
+            setTimeout(simulateAndAnimate, DRAW_SPEED_MS); 
+        }
+
+        /**
+         * 更新网页上的统计数据。
+         */
+        function updateResults() {
+            // 统计计算
+            let piEstimate = (2 * l / L) * (N_current / Nc_total);
+            if (Nc_total === 0) piEstimate = NaN;
+
+            // 更新 HTML 元素
+            document.getElementById('total-count').textContent = N_current.toLocaleString();
+            document.getElementById('crosses').textContent = Nc_total.toLocaleString();
+            
+            const piElement = document.getElementById('pi-value');
+            if (!isNaN(piEstimate) && N_current > 10) { 
+                piElement.textContent = piEstimate.toFixed(6);
+            } else if (N_current > 0) {
+                piElement.textContent = "正在统计...";
+            }
+
+            // 更新进度条
+            const progress = (N_current / N_total) * 100;
+            const progressBarFill = document.getElementById('progressBarFill');
+            progressBarFill.style.width = `${progress.toFixed(2)}%`;
+            progressBarFill.textContent = `${progress.toFixed(1)}%`;
+        }
+
+        /**
+         * 启动可视化模拟的主函数。
+         */
+        function startVisualSimulation() {
+            if (isRunning) return; 
+            
+            // 1. 获取参数
+            N_total = parseInt(document.getElementById('totalDrops').value);
+            L = parseFloat(document.getElementById('lineDistance').value);
+            l = parseFloat(document.getElementById('needleLength').value);
+            
+            // 2. 校验
+            if (N_total <= 0 || L <= 0 || l <= 0) {
+                alert("所有参数必须为正数！");
+                return;
+            }
+            if (N_total < 10) {
+                 alert(`总投针次数过少。为获得可靠结果，请设置至少 ${VISUAL_LIMIT} 次或更多。`);
+                 return;
+            }
+
+            // 3. 重置状态
+            N_current = 0;
+            Nc_total = 0;
+            isRunning = true;
+            startButton.textContent = "正在运行...";
+            startButton.disabled = true;
+            
+            // 4. 绘制平行线并启动循环
+            lineSpacingPx = drawLines();
+            document.getElementById('total-count').textContent = N_total.toLocaleString();
+            updateResults(); // 初始化显示
+            
+            simulateAndAnimate();
+        }
+    </script>
+
+</body>
+</html>
